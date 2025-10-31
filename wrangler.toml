@@ -1,0 +1,7 @@
+name = "lunchmoney-mcp"
+main = "src/index.ts"
+compatibility_date = "2024-05-29"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+LUNCHMONEY_API_BASE = "https://dev.lunchmoney.app/v1"
