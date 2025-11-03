@@ -6,6 +6,7 @@ This project hosts a remote [Model Context Protocol](https://modelcontextprotoco
 
 - Read-only coverage of key Lunch Money resources: assets, categories, budgets, tags, recurring expenses, and transactions.
 - Minimal JSON-RPC implementation tailored to the MCP handshake, tool discovery, and tool invocation lifecycle.
+- Supports both WebSocket and Server-Sent Events (SSE) transports so you can connect from browsers, Cloudflare AI Gateway, or other HTTP-only environments.
 - Optional bearer token auth layer that protects the Worker from unauthorized MCP connections.
 - Schema descriptions for each tool to help MCP clients validate arguments before invocation.
 
@@ -45,16 +46,41 @@ wrangler.toml     // Cloudflare Worker configuration
    ```bash
    npx wrangler secret put MCP_ACCESS_TOKEN
    ```
-5. Start a local development server that supports MCP WebSocket connections:
+5. Start a local development server that supports MCP WebSocket or SSE connections:
    ```bash
    npm run dev
    ```
 
-The Worker responds to standard HTTP requests with a simple health message. MCP clients should perform a WebSocket upgrade request to establish the protocol session.
+The Worker responds to standard HTTP requests with a simple health message. MCP clients can either perform a WebSocket upgrade request or establish an SSE session to speak MCP with the Worker.
+
+### Connecting over SSE
+
+Some HTTP environments (for example, Cloudflare AI Gateway) only support Server-Sent Events. To initiate an SSE-backed MCP session:
+
+1. Initiate the SSE stream and capture the session identifier returned in the `X-MCP-Session` response header:
+   ```bash
+   curl -N \
+     -H "Accept: text/event-stream" \
+     -H "Authorization: Bearer $MCP_ACCESS_TOKEN" \
+     http://127.0.0.1:8787/ > stream.log
+   ```
+   Keep this connection running; the Worker will stream JSON-RPC responses over the SSE channel.
+2. Use the reported session identifier to send MCP JSON-RPC requests via POST:
+   ```bash
+   curl \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer $MCP_ACCESS_TOKEN" \
+     -H "X-MCP-Session: <session-id>" \
+     -d '{"jsonrpc":"2.0","id":"1","method":"initialize"}' \
+     http://127.0.0.1:8787/
+   ```
+   The Worker validates the JSON payload and pushes the response to the SSE stream. Subsequent MCP method calls (e.g., `tools/list`, `tools/call`) follow the same pattern.
+
+When you are done, close the SSE stream (Ctrl+C). The Worker cleans up the in-memory session state automatically.
 
 ### Testing with MCP Inspector
 
-Use the [MCP Inspector](https://www.npmjs.com/package/@modelcontextprotocol/inspector) to manually exercise the Worker tools:
+Use the [MCP Inspector](https://www.npmjs.com/package/@modelcontextprotocol/inspector) to manually exercise the Worker tools over WebSockets:
 
 1. Start the Worker locally (optionally choosing a port that the inspector can reach):
    ```bash

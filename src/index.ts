@@ -9,6 +9,10 @@ export interface Env {
 
 const JSON_RPC_VERSION = "2.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-05-01";
+const SSE_SESSION_HEADER = "X-MCP-Session";
+const SOCKET_READY_STATE_OPEN = 1;
+
+const sseSessions = new Map<string, SseSessionRecord>();
 
 function authorizeRequest(request: Request, expectedToken?: string): Response | null {
   if (!expectedToken) {
@@ -48,23 +52,16 @@ export default {
     if (authFailure) {
       return authFailure;
     }
+    if (request.method === "POST" && request.headers.has(SSE_SESSION_HEADER)) {
+      return handleSseMessage(request);
+    }
+
+    if (isSseRequest(request)) {
+      return handleSseHandshake(request, env);
+    }
+
     if (request.headers.get("Upgrade") === "websocket") {
-      if (!env.LUNCHMONEY_TOKEN) {
-        return new Response("Missing LUNCHMONEY_TOKEN secret", { status: 500 });
-      }
-
-      const client = new LunchMoneyClient({
-        token: env.LUNCHMONEY_TOKEN,
-        baseUrl: env.LUNCHMONEY_API_BASE ?? "https://dev.lunchmoney.app/v1"
-      });
-      const manifest = createManifest(client);
-
-      const pair = new WebSocketPair();
-      const [clientSocket, serverSocket] = Object.values(pair);
-      const connection = new McpConnection(serverSocket, manifest);
-      connection.start();
-
-      return new Response(null, { status: 101, webSocket: clientSocket });
+      return handleWebSocketUpgrade(env);
     }
 
     if (request.method === "GET") {
@@ -78,13 +75,271 @@ export default {
   }
 };
 
+function handleWebSocketUpgrade(env: Env): Response {
+  if (!env.LUNCHMONEY_TOKEN) {
+    return new Response("Missing LUNCHMONEY_TOKEN secret", { status: 500 });
+  }
+
+  const { manifest } = createLunchMoneyManifest(env);
+
+  const pair = new WebSocketPair();
+  const [clientSocket, serverSocket] = Object.values(pair) as [WebSocket, WebSocket];
+  const connection = new McpConnection(serverSocket as unknown as SocketLike, manifest);
+  connection.start();
+
+  return new Response(null, { status: 101, webSocket: clientSocket });
+}
+
+function handleSseHandshake(_request: Request, env: Env): Response {
+  if (!env.LUNCHMONEY_TOKEN) {
+    return new Response("Missing LUNCHMONEY_TOKEN secret", { status: 500 });
+  }
+
+  const { manifest } = createLunchMoneyManifest(env);
+  const { socket, stream, dispose } = createSseChannel();
+  const connection = new McpConnection(socket, manifest);
+  const sessionId = crypto.randomUUID();
+
+  connection.start();
+  socket.sendComment(`session ${sessionId} ready`);
+
+  socket.addEventListener("close", () => {
+    sseSessions.delete(sessionId);
+    dispose();
+  });
+
+  sseSessions.set(sessionId, { connection, socket });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      [SSE_SESSION_HEADER]: sessionId
+    }
+  });
+}
+
+async function handleSseMessage(request: Request): Promise<Response> {
+  const sessionId = request.headers.get(SSE_SESSION_HEADER);
+  if (!sessionId) {
+    return new Response(`Missing ${SSE_SESSION_HEADER} header`, { status: 400 });
+  }
+
+  const session = sseSessions.get(sessionId);
+  if (!session) {
+    return new Response("Unknown MCP session", { status: 404 });
+  }
+
+  let payloadText: string;
+  try {
+    const text = await request.text();
+    payloadText = text.trim().length === 0 ? "{}" : text;
+    JSON.parse(payloadText);
+  } catch (error) {
+    console.error("Invalid SSE MCP payload", error);
+    return new Response("Invalid JSON payload", { status: 400 });
+  }
+
+  try {
+    await session.connection.receive(payloadText);
+  } catch (error) {
+    console.error("Failed to process MCP message", error);
+    return new Response("Failed to process MCP message", { status: 500 });
+  }
+
+  return new Response(null, { status: 202 });
+}
+
+function createLunchMoneyManifest(env: Env): { manifest: Manifest } {
+  const client = new LunchMoneyClient({
+    token: env.LUNCHMONEY_TOKEN,
+    baseUrl: env.LUNCHMONEY_API_BASE ?? "https://dev.lunchmoney.app/v1"
+  });
+  const manifest = createManifest(client);
+  return { manifest };
+}
+
+function createSseChannel(): {
+  socket: SseSocket;
+  stream: ReadableStream<Uint8Array>;
+  dispose: () => void;
+} {
+  const encoder = new TextEncoder();
+  let socketRef: SseSocket | undefined;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      socketRef = new SseSocketImpl(controller, encoder);
+      socketRef.accept();
+      socketRef.startKeepAlive();
+      controller.enqueue(encoder.encode(`: connected ${new Date().toISOString()}\n\n`));
+    },
+    cancel() {
+      socketRef?.handleDisconnect();
+    }
+  });
+
+  if (!socketRef) {
+    throw new Error("Failed to initialize SSE socket");
+  }
+
+  const dispose = () => {
+    socketRef?.stopKeepAlive();
+  };
+
+  return { socket: socketRef, stream, dispose };
+}
+
+function isSseRequest(request: Request): boolean {
+  const upgrade = request.headers.get("Upgrade");
+  if (upgrade && upgrade.toLowerCase() === "websocket") {
+    return false;
+  }
+
+  const accept = request.headers.get("Accept") ?? "";
+  if (accept.toLowerCase().includes("text/event-stream")) {
+    return true;
+  }
+
+  const transportHeader = request.headers.get("cf-mcp-transport");
+  if (transportHeader && transportHeader.toLowerCase() === "sse") {
+    return true;
+  }
+
+  const url = new URL(request.url);
+  return url.searchParams.get("transport") === "sse";
+}
+
+interface SseSessionRecord {
+  connection: McpConnection;
+  socket: SseSocket;
+}
+
+interface SocketLike {
+  accept(): void;
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(
+    type: "message" | "close",
+    listener: (event: MessageEventLike | CloseEventLike) => void
+  ): void;
+}
+
+interface SseSocket extends SocketLike {
+  sendComment(comment: string): void;
+  startKeepAlive(): void;
+  stopKeepAlive(): void;
+  handleDisconnect(): void;
+}
+
+interface MessageEventLike {
+  data: unknown;
+}
+
+interface CloseEventLike {
+  code?: number;
+  reason?: string;
+}
+
+class SseSocketImpl implements SseSocket {
+  readyState = 0;
+  private keepAliveTimer: number | undefined;
+  private readonly messageListeners = new Set<(event: MessageEventLike) => void>();
+  private readonly closeListeners = new Set<(event: CloseEventLike) => void>();
+
+  constructor(
+    private readonly controller: ReadableStreamDefaultController<Uint8Array>,
+    private readonly encoder: TextEncoder
+  ) {}
+
+  accept(): void {
+    if (this.readyState === 0) {
+      this.readyState = SOCKET_READY_STATE_OPEN;
+    }
+  }
+
+  send(data: string): void {
+    if (this.readyState !== SOCKET_READY_STATE_OPEN) {
+      return;
+    }
+    this.controller.enqueue(this.encoder.encode(`data: ${data}\n\n`));
+  }
+
+  sendComment(comment: string): void {
+    if (this.readyState !== SOCKET_READY_STATE_OPEN) {
+      return;
+    }
+    this.controller.enqueue(this.encoder.encode(`: ${comment}\n\n`));
+  }
+
+  close(code = 1000, reason = ""): void {
+    if (this.readyState === 3) {
+      return;
+    }
+
+    this.readyState = 2;
+    this.stopKeepAlive();
+    if (reason) {
+      this.controller.enqueue(
+        this.encoder.encode(`event: close\ndata: ${JSON.stringify({ code, reason })}\n\n`)
+      );
+    }
+    this.controller.close();
+    this.readyState = 3;
+    this.emitClose({ code, reason });
+  }
+
+  handleDisconnect(): void {
+    if (this.readyState === 3) {
+      return;
+    }
+    this.stopKeepAlive();
+    this.readyState = 3;
+    this.emitClose({ code: 1000, reason: "client disconnected" });
+  }
+
+  startKeepAlive(): void {
+    this.stopKeepAlive();
+    this.keepAliveTimer = setInterval(() => {
+      this.sendComment(`heartbeat ${new Date().toISOString()}`);
+    }, 30_000) as unknown as number;
+  }
+
+  stopKeepAlive(): void {
+    if (this.keepAliveTimer !== undefined) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = undefined;
+    }
+  }
+
+  addEventListener(
+    type: "message" | "close",
+    listener: (event: MessageEventLike | CloseEventLike) => void
+  ): void {
+    if (type === "message") {
+      this.messageListeners.add(listener as (event: MessageEventLike) => void);
+    } else if (type === "close") {
+      this.closeListeners.add(listener as (event: CloseEventLike) => void);
+    }
+  }
+
+  private emitClose(event: CloseEventLike): void {
+    for (const listener of this.closeListeners) {
+      listener(event);
+    }
+  }
+}
+
 class McpConnection {
-  private readonly socket: WebSocket;
+  private readonly socket: SocketLike;
   private readonly manifest: Manifest;
   private readonly tools: Map<string, ToolDefinition>;
   private readonly pending: Set<Promise<unknown>> = new Set();
 
-  constructor(socket: WebSocket, manifest: Manifest) {
+  constructor(socket: SocketLike, manifest: Manifest) {
     this.socket = socket;
     this.manifest = manifest;
     this.tools = new Map(manifest.tools.map((tool) => [tool.name, tool]));
@@ -94,11 +349,7 @@ class McpConnection {
     this.socket.accept();
 
     this.socket.addEventListener("message", (event) => {
-      const promise = this.handleMessage(event.data);
-      this.pending.add(promise);
-      promise.finally(() => this.pending.delete(promise)).catch((error) => {
-        console.error("Error handling MCP message", error);
-      });
+      this.receive(event.data).catch(() => undefined);
     });
 
     this.socket.addEventListener("close", () => {
@@ -107,6 +358,17 @@ class McpConnection {
       }
       this.pending.clear();
     });
+  }
+
+  receive(data: unknown): Promise<void> {
+    const promise = this.handleMessage(data);
+    this.pending.add(promise);
+    promise
+      .finally(() => this.pending.delete(promise))
+      .catch((error) => {
+        console.error("Error handling MCP message", error);
+      });
+    return promise;
   }
 
   private async handleMessage(data: unknown): Promise<void> {
@@ -349,11 +611,10 @@ class McpConnection {
   }
 
   private send(message: JsonRpcResponse): void {
-    if (this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket.readyState === SOCKET_READY_STATE_OPEN) {
       this.socket.send(JSON.stringify(message));
     }
   }
-}
 
   private normalizeArguments(raw: unknown): unknown {
     if (raw === null || raw === undefined) {
@@ -401,6 +662,7 @@ class McpConnection {
 
     return { value: raw };
   }
+}
 
 type JsonRpcId = string | number | null;
 
